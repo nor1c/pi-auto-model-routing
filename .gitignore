@@ -1,0 +1,3 @@
+# Runtime configuration is intentionally kept beside the installed extension.
+.auto-router.config.json
+.auto-router.config.json.tmp-*
