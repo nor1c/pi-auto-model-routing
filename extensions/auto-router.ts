@@ -7,6 +7,7 @@ import type {
 	ExtensionContext,
 	ModelRouteRequest,
 } from "@earendil-works/pi-coding-agent";
+import { fuzzyFilter, Input, SelectList, truncateToWidth } from "@earendil-works/pi-tui";
 
 const ROUTER_PROVIDER = "auto-router";
 const ROUTER_MODEL_ID = "auto";
@@ -66,6 +67,23 @@ type RouterState = {
 		id: string;
 	};
 	thinkingLevel: ModelThinkingLevel;
+	report?: RouteReport;
+};
+
+type RouteReport = {
+	phase: "selecting" | "selected" | "fallback" | "cancelled" | "error";
+	classifier?: string;
+	difficulty?: Difficulty;
+	routeDifficulty?: Difficulty;
+	model?: string;
+	thinkingLevel?: ModelThinkingLevel;
+	note?: string;
+};
+
+type ClassificationResult = {
+	difficulty?: Difficulty;
+	classifier?: string;
+	note?: string;
 };
 
 type RouteResult = {
@@ -85,7 +103,8 @@ const DEFAULT_CONFIG: AutoRouterConfig = {
 
 let config: AutoRouterConfig = cloneConfig(DEFAULT_CONFIG);
 let configError: string | undefined;
-let lastRoute: { difficulty: Difficulty; model: string } | undefined;
+let lastRoute: RouteReport | undefined;
+let awaitingFirstTask = false;
 
 function cloneConfig(value: AutoRouterConfig): AutoRouterConfig {
 	return JSON.parse(JSON.stringify(value)) as AutoRouterConfig;
@@ -97,6 +116,40 @@ function isDifficulty(value: unknown): value is Difficulty {
 
 function isThinkingLevel(value: unknown): value is ModelThinkingLevel {
 	return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
+}
+
+function normalizeRouteReport(value: unknown): RouteReport | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const candidate = value as Record<string, unknown>;
+	const phases = ["selecting", "selected", "fallback", "cancelled", "error"] as const;
+	if (typeof candidate.phase !== "string" || !phases.includes(candidate.phase as (typeof phases)[number])) {
+		return undefined;
+	}
+	const report: RouteReport = { phase: candidate.phase as RouteReport["phase"] };
+	if (typeof candidate.classifier === "string") report.classifier = candidate.classifier;
+	if (isDifficulty(candidate.difficulty)) report.difficulty = candidate.difficulty;
+	if (isDifficulty(candidate.routeDifficulty)) report.routeDifficulty = candidate.routeDifficulty;
+	if (typeof candidate.model === "string") report.model = candidate.model;
+	if (isThinkingLevel(candidate.thinkingLevel)) report.thinkingLevel = candidate.thinkingLevel;
+	if (typeof candidate.note === "string") report.note = candidate.note;
+	return report;
+}
+
+function restoreRouteReport(ctx: ExtensionContext): void {
+	for (const entry of [...ctx.sessionManager.getBranch()].reverse()) {
+		if (entry.type !== "custom" || entry.customType !== "pi.virtual-model-state") continue;
+		const data = entry.data;
+		if (!data || typeof data !== "object") continue;
+		const candidate = data as Record<string, unknown>;
+		if (candidate.provider !== ROUTER_PROVIDER || candidate.modelId !== ROUTER_MODEL_ID) continue;
+		const state = candidate.state;
+		if (!state || typeof state !== "object") continue;
+		const report = normalizeRouteReport((state as Record<string, unknown>).report);
+		if (report) {
+			lastRoute = report;
+			return;
+		}
+	}
 }
 
 function normalizeModelReference(value: unknown): ModelReference | undefined {
@@ -186,6 +239,7 @@ function resetConfig(): void {
 	config = cloneConfig(DEFAULT_CONFIG);
 	configError = undefined;
 	lastRoute = undefined;
+	awaitingFirstTask = false;
 }
 
 function modelKey(model: { provider: string; id: string }): string {
@@ -322,10 +376,17 @@ function extractDifficulty(text: string): Difficulty | undefined {
 async function classifyTask(
 	ctx: ExtensionContext,
 	request: ModelRouteRequest<RouterState>,
-): Promise<Difficulty | undefined> {
+): Promise<ClassificationResult> {
 	const classifierReference = config.classifier;
 	const classifier = findAvailableModel(ctx, classifierReference);
-	if (!classifier) return undefined;
+	if (!classifier) {
+		return {
+			note: classifierReference
+				? `Selector ${modelKey(classifierReference)} is unavailable; using fallback difficulty.`
+				: "No selector configured; using fallback difficulty.",
+		};
+	}
+	const classifierKey = modelKey(classifier);
 
 	const task = latestUserText(request.messages).slice(0, config.maxPromptCharacters);
 	const classifierMessage: Message = {
@@ -353,39 +414,84 @@ async function classifyTask(
 			},
 		);
 		const response = await stream.result();
-		if (response.stopReason === "error" || response.stopReason === "aborted") return undefined;
-		return extractDifficulty(assistantText(response));
+		request.signal?.throwIfAborted();
+		if (response.stopReason === "error" || response.stopReason === "aborted") {
+			return { classifier: classifierKey, note: "Selector request failed; using fallback difficulty." };
+		}
+		const difficulty = extractDifficulty(assistantText(response));
+		return {
+			classifier: classifierKey,
+			difficulty,
+			note: difficulty ? undefined : "Selector returned an invalid difficulty; using fallback difficulty.",
+		};
 	} catch {
-		return undefined;
+		request.signal?.throwIfAborted();
+		return { classifier: classifierKey, note: "Selector request failed or timed out; using fallback difficulty." };
 	}
 }
 
+function isRouterSelected(ctx: ExtensionContext): boolean {
+	return ctx.model?.provider === ROUTER_PROVIDER && ctx.model.id === ROUTER_MODEL_ID;
+}
+
+function formatReport(report: RouteReport): string[] {
+	const difficulty = report.difficulty ?? "pending";
+	const route = report.routeDifficulty && report.routeDifficulty !== report.difficulty
+		? ` (fallback route: ${report.routeDifficulty})`
+		: "";
+	const thinking = report.thinkingLevel ? ` [${report.thinkingLevel}]` : "";
+	return [
+		`Auto-router: ${report.phase}`,
+		`Selector: ${report.classifier ?? "not run"}`,
+		`Difficulty: ${difficulty}${route}`,
+		`Task model: ${report.model ? `${report.model}${thinking}` : "pending"}`,
+		...(report.note ? [report.note] : []),
+	];
+}
+
 function updateStatus(ctx: ExtensionContext): void {
-	if (!config.showStatus || ctx.model?.provider !== ROUTER_PROVIDER || ctx.model.id !== ROUTER_MODEL_ID) {
+	if (!config.showStatus || (!isRouterSelected(ctx) && !awaitingFirstTask)) {
 		ctx.ui.setStatus("auto-router", undefined);
+		ctx.ui.setWidget("auto-router-report", undefined);
 		return;
 	}
 
 	if (lastRoute) {
-		ctx.ui.setStatus("auto-router", `auto: ${lastRoute.difficulty} → ${lastRoute.model}`);
-	} else if (configError) {
-		ctx.ui.setStatus("auto-router", "auto: invalid config");
-	} else if (!config.classifier || DIFFICULTIES.some((difficulty) => !config.routes[difficulty])) {
-		ctx.ui.setStatus("auto-router", "auto: configure /auto-router-config");
-	} else {
-		ctx.ui.setStatus("auto-router", "auto: ready");
+		const summary = lastRoute.phase === "selecting"
+			? `selecting with ${lastRoute.classifier ?? "fallback"}`
+			: `${lastRoute.difficulty ?? lastRoute.phase} → ${lastRoute.model ?? "pending"}`;
+		ctx.ui.setStatus("auto-router", `auto: ${summary}`);
+		ctx.ui.setWidget("auto-router-report", formatReport(lastRoute));
+		return;
 	}
+
+	let status = "ready";
+	if (configError) status = "invalid config";
+	else if (!config.classifier || DIFFICULTIES.some((difficulty) => !config.routes[difficulty])) {
+		status = "configure /auto-router-config";
+	}
+	ctx.ui.setStatus("auto-router", `auto: ${status}`);
+	ctx.ui.setWidget("auto-router-report", [
+		`Auto-router: ${status}`,
+		`Selector: ${formatModelReference(config.classifier)}`,
+		"Difficulty: waiting for task | Task model: pending",
+	]);
 }
 
-function applyRouteStatus(ctx: ExtensionContext, route: RouteResult): void {
-	lastRoute = {
+function applyRouteStatus(ctx: ExtensionContext, route: RouteResult, report?: RouteReport): RouteReport {
+	lastRoute = report ?? {
+		phase: "selected",
 		difficulty: route.difficulty,
+		routeDifficulty: route.difficulty,
 		model: modelKey(route.model),
+		thinkingLevel: route.thinkingLevel,
+		note: "Continuing the current task without reclassification.",
 	};
 	updateStatus(ctx);
+	return lastRoute;
 }
 
-function buildState(route: RouteResult): RouterState {
+function buildState(route: RouteResult, report?: RouteReport): RouterState {
 	return {
 		difficulty: route.difficulty,
 		model: {
@@ -393,7 +499,23 @@ function buildState(route: RouteResult): RouterState {
 			id: route.model.id,
 		},
 		thinkingLevel: route.thinkingLevel,
+		report: report ?? lastRoute,
 	};
+}
+
+function classifierDisplay(ctx: ExtensionContext): string {
+	const reference = config.classifier;
+	const model = findAvailableModel(ctx, reference);
+	return model ? modelKey(model) : formatModelReference(reference);
+}
+
+function beginTaskSelection(ctx: ExtensionContext): void {
+	lastRoute = {
+		phase: "selecting",
+		classifier: classifierDisplay(ctx),
+		note: "Selector is classifying the task difficulty…",
+	};
+	updateStatus(ctx);
 }
 
 function routeFromState(ctx: ExtensionContext, state: RouterState): RouteResult | undefined {
@@ -430,7 +552,81 @@ async function selectModel(ctx: ExtensionContext, title: string): Promise<Model<
 		ctx.ui.notify("No available physical chat models were found in Pi's /model catalog.", "error");
 		return undefined;
 	}
-	const selected = await ctx.ui.select(title, labels);
+	if (ctx.mode !== "tui") {
+		while (true) {
+			const query = await ctx.ui.input(`${title} — search by provider, ID, or name`);
+			if (query === undefined) return undefined;
+			const matches = fuzzyFilter(labels, query, (label) => label);
+			if (matches.length === 0) {
+				ctx.ui.notify("No matching models. Try another search.", "info");
+				continue;
+			}
+			const selected = await ctx.ui.select(title, matches);
+			return selected ? byLabel.get(selected) : undefined;
+		}
+	}
+
+	const selected = await ctx.ui.custom<string | undefined>((tui, theme, keybindings, done) => {
+		const search = new Input({ placeholder: "Type a provider, model ID, or name to search" });
+		let list: SelectList;
+		let matchCount = labels.length;
+		const rebuildList = () => {
+			const matches = fuzzyFilter(labels, search.getValue(), (label) => label);
+			matchCount = matches.length;
+			list = new SelectList(
+				matches.map((label) => ({ value: label, label })),
+				8,
+				{
+					selectedPrefix: (text) => theme.fg("accent", text),
+					selectedText: (text) => theme.fg("accent", text),
+					description: (text) => theme.fg("muted", text),
+					scrollInfo: (text) => theme.fg("dim", text),
+					noMatch: (text) => theme.fg("warning", text),
+				},
+			);
+		};
+		rebuildList();
+
+		return {
+			capturesViewportInput: true,
+			get focused() { return search.focused; },
+			set focused(value: boolean) { search.focused = value; },
+			render(width: number) {
+				return [
+					theme.fg("accent", title),
+					...search.render(width),
+					...(matchCount > 0 ? list.render(width) : [theme.fg("warning", "No matching models")]),
+					theme.fg("dim", `${matchCount}/${labels.length} models · type to search · ↑↓ navigate · enter select · esc cancel`),
+				].map((line) => truncateToWidth(line, width));
+			},
+			invalidate() { search.invalidate(); list.invalidate(); },
+			handleInput(data: string) {
+				if (keybindings.matches(data, "tui.select.cancel")) {
+					done(undefined);
+					return;
+				}
+				if (keybindings.matches(data, "tui.select.confirm")) {
+					const item = list.getSelectedItem();
+					if (item) done(item.value);
+					return;
+				}
+				const navigationKeys = [
+					"tui.select.up",
+					"tui.select.down",
+					"tui.select.pageUp",
+					"tui.select.pageDown",
+				] as const;
+				if (navigationKeys.some((key) => keybindings.matches(data, key))) {
+					list.handleInput(data);
+				} else {
+					const previousQuery = search.getValue();
+					search.handleInput(data);
+					if (search.getValue() !== previousQuery) rebuildList();
+				}
+				tui.requestRender();
+			},
+		};
+	}, { blocked: { kind: "question", message: title } });
 	return selected ? byLabel.get(selected) : undefined;
 }
 
@@ -603,14 +799,20 @@ export default function autoRouterExtension(pi: ExtensionAPI): void {
 		async route(request, ctx) {
 			if (request.reason === "direct") {
 				const route = chooseFallbackRoute(ctx, request.thinkingLevel);
-				applyRouteStatus(ctx, route);
 				return { model: route.model, thinkingLevel: route.thinkingLevel };
 			}
 
 			if (request.reason !== "user") {
 				const sticky = request.state ? routeFromState(ctx, request.state) : undefined;
 				if (sticky) {
-					applyRouteStatus(ctx, sticky);
+					const report = normalizeRouteReport(request.state?.report) ?? {
+						phase: "selected" as const,
+						difficulty: sticky.difficulty,
+						routeDifficulty: sticky.difficulty,
+						model: modelKey(sticky.model),
+						thinkingLevel: sticky.thinkingLevel,
+					};
+					applyRouteStatus(ctx, sticky, report);
 					return {
 						model: sticky.model,
 						thinkingLevel: sticky.thinkingLevel,
@@ -628,10 +830,21 @@ export default function autoRouterExtension(pi: ExtensionAPI): void {
 						const stateDifficulty = request.state?.difficulty;
 						const route: RouteResult = {
 							model: availablePrevious,
-						thinkingLevel: previous.thinkingLevel ?? request.thinkingLevel,
+							thinkingLevel: previous.thinkingLevel ?? request.thinkingLevel,
 							difficulty: isDifficulty(stateDifficulty) ? stateDifficulty : config.fallback,
 						};
-						applyRouteStatus(ctx, route);
+						const previousReport = normalizeRouteReport(request.state?.report);
+						applyRouteStatus(ctx, route, {
+							...(previousReport ?? {
+								phase: "selected" as const,
+								classifier: classifierDisplay(ctx),
+								difficulty: route.difficulty,
+							}),
+							routeDifficulty: route.difficulty,
+							model: modelKey(route.model),
+							thinkingLevel: route.thinkingLevel,
+							note: previousReport?.note ?? "Retrying or continuing on the previous task model.",
+						});
 						return { model: route.model, thinkingLevel: route.thinkingLevel, state: request.state };
 					}
 				}
@@ -641,14 +854,41 @@ export default function autoRouterExtension(pi: ExtensionAPI): void {
 				return { model: route.model, thinkingLevel: route.thinkingLevel, state: buildState(route) };
 			}
 
-			const difficulty = (await classifyTask(ctx, request)) ?? config.fallback;
-			const route = resolveConfiguredRoute(ctx, difficulty, request.thinkingLevel);
-			applyRouteStatus(ctx, route);
-			return {
-				model: route.model,
-				thinkingLevel: route.thinkingLevel,
-				state: buildState(route),
-			};
+			beginTaskSelection(ctx);
+			try {
+				request.signal?.throwIfAborted();
+				const classification = await classifyTask(ctx, request);
+				request.signal?.throwIfAborted();
+				const difficulty = classification.difficulty ?? config.fallback;
+				const route = resolveConfiguredRoute(ctx, difficulty, request.thinkingLevel);
+				const routeUnavailable = !findAvailableModel(ctx, config.routes[difficulty]);
+				const notes = [
+					classification.note,
+					routeUnavailable ? `The ${difficulty} route is unavailable; using a fallback model.` : undefined,
+				].filter(Boolean);
+				const report = applyRouteStatus(ctx, route, {
+					phase: notes.length > 0 ? "fallback" : "selected",
+					classifier: classification.classifier,
+					difficulty,
+					routeDifficulty: route.difficulty,
+					model: modelKey(route.model),
+					thinkingLevel: route.thinkingLevel,
+					note: notes.length > 0 ? notes.join(" ") : undefined,
+				});
+				return {
+					model: route.model,
+					thinkingLevel: route.thinkingLevel,
+					state: buildState(route, report),
+				};
+			} catch (error) {
+				lastRoute = {
+					phase: request.signal?.aborted ? "cancelled" : "error",
+					classifier: lastRoute?.classifier,
+					note: request.signal?.aborted ? "Task selection cancelled." : "No task model could be selected.",
+				};
+				updateStatus(ctx);
+				throw error;
+			}
 		},
 	});
 
@@ -666,14 +906,64 @@ export default function autoRouterExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		config = loadConfig();
 		lastRoute = undefined;
-		updateStatus(ctx);
+		awaitingFirstTask = false;
+		restoreRouteReport(ctx);
 		if (configError) ctx.ui.notify(`Auto-router config could not be loaded: ${configError}`, "warning");
+
+		const hasUserTask = ctx.sessionManager.getBranch().some(
+			(entry) => entry.type === "message" && entry.message.role === "user",
+		);
+		const isNewSession = event.reason === "new" || (event.reason === "startup" && !hasUserTask);
+		if (!isNewSession && !hasUserTask && config.classifier && ctx.model) {
+			awaitingFirstTask = modelKey(ctx.model) === modelKey(config.classifier);
+		}
+		if (isNewSession && config.classifier) {
+			const classifier = findAvailableModel(ctx, config.classifier);
+			if (!classifier) {
+				ctx.ui.notify(`Auto-router selector ${modelKey(config.classifier)} is unavailable.`, "warning");
+			} else {
+				try {
+					const selected = ctx.model && modelKey(ctx.model) === modelKey(classifier)
+						? true
+						: await pi.setModel(classifier);
+					if (selected) {
+						if (config.classifier.thinkingLevel) pi.setThinkingLevel(config.classifier.thinkingLevel);
+						awaitingFirstTask = true;
+					} else {
+						ctx.ui.notify(`Could not activate auto-router selector ${modelKey(classifier)}.`, "warning");
+					}
+				} catch {
+					ctx.ui.notify(`Could not activate auto-router selector ${modelKey(classifier)}.`, "warning");
+				}
+			}
+		}
+		updateStatus(ctx);
+	});
+
+	pi.on("before_agent_start", async (_event, ctx) => {
+		if (!awaitingFirstTask) return;
+		try {
+			const router = ctx.modelRegistry.find(ROUTER_PROVIDER, ROUTER_MODEL_ID);
+			if (!router || !(await pi.setModel(router))) throw new Error("Auto-router is unavailable.");
+			awaitingFirstTask = false;
+			updateStatus(ctx);
+		} catch {
+			ctx.abort();
+			ctx.ui.notify("Could not activate auto-router for this task.", "error");
+		}
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		lastRoute = undefined;
+		restoreRouteReport(ctx);
+		updateStatus(ctx);
 	});
 
 	pi.on("model_select", async (_event, ctx) => {
+		awaitingFirstTask = false;
 		updateStatus(ctx);
 	});
 }
